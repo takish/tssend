@@ -29,9 +29,20 @@ make tar      # 日付付きtarball生成
 ## アーキテクチャ
 
 - `main()` でオプション解析後、`client()` または `server()` に分岐
+- `permute_args()` を `getopt()` の前に呼び出して argv を「オプション群 → 操作対象」へ並び替え（macOS(BSD) は最初の非オプションでパースを打ち切るため）
 - 統計表示は `SIGALRM` ハンドラ (`display_log`) で 1 秒ごとに実行
+- クライアントモードの送信カウンタは `pkt_count`（試行数）と `send_drop`（ENOBUFS でスキップした数）の 2 本立て。表示レートは `pkt_count - send_drop`（実送信数）で算出
 - raw ソケット (`-r` オプション) は `raw_send.c` の `raw_udpip_init()` / `fill_udpip_hdr()` を使用
 - `rtc.h` の RTC タイマーは Linux 専用・デフォルト無効（`tssend.c` の `#define RTC` をコメントアウト）
+
+## シグナル
+
+| シグナル | ハンドラ | 動作 |
+|--------|---------|------|
+| `SIGALRM` | `display_log` | 1 秒ごとの統計表示 |
+| `SIGINT` | `intr_handler` | 即座に終了 (`_exit(0)`) |
+| `SIGUSR1` | `reset_handler` | 累積カウンタ (`cumulate_lost`, `cumulate_cnt`, `jitter`) をリセット。測定は継続 |
+| `SIGHUP` | `update_handler` | 何もしない（将来拡張用） |
 
 ## プラットフォーム注意点
 
@@ -44,3 +55,5 @@ make tar      # 日付付きtarball生成
 - `-r` (raw ソケット) は root 権限が必要。非 root で実行すると `socket()` が失敗する
 - `-b` (帯域幅) と `-n` (パケット数) と `-l` (ペイロード長) を同時指定した場合の優先順位: `p_len` が DEFAULT_PL 以外なら `pkt_num = band/p_len`、`pkt_num` が DEFAULT_PKT_NUM 以外なら `p_len = band/pkt_num`、それ以外は `pkt_num = band/DEFAULT_PL`
 - デフォルトポートは 9000（クライアント送信・サーバー受信ともに）
+- クライアント出力の **Sent** は `sendto()` 成功数（ENOBUFS スキップ分を除く）。ドライバ/リンク層でのロスは見えないため、ワイヤ上の真値は `netstat -ib` で要確認
+- macOS では ENOBUFS（送信キュー溢れ）が発生しやすい。high-rate テスト時に **Dropped** が増えた場合はレートを下げるか送信ソケットのバッファ (`SO_SNDBUF`) を拡大する
