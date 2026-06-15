@@ -14,6 +14,9 @@
 #include <netinet/ip.h>
 #include <netinet/udp.h>
 #include <signal.h>
+#include <unistd.h>
+#include <poll.h>
+#include <ncurses.h>
 
 //#define RTC
 
@@ -79,11 +82,30 @@ int change;
 int p_len = DEFAULT_PL;
 long jitter = 0;
 
-/* Ctrl-C (SIGINT): 即座に終了する */
+/* TUI / イベントループ制御 ----------------------------------------------- */
+/* SIGALRM ハンドラは描画を直接行わず、このフラグを立てるだけにする。
+   ncurses の描画関数は async-signal-safe ではないため、実際の描画は
+   通常コンテキスト（client/server ループ内）から行う。 */
+volatile sig_atomic_t g_tick = 0;
+volatile sig_atomic_t g_quit = 0;
+int g_tui = 0;            /* -G 指定で 1。ncurses ダッシュボード表示 */
+
+/* ヘッダ表示用のメタ情報（描画関数から参照する） */
+const char *g_dest = "-";
+const char *g_port = "-";
+
+/* レート履歴リングバッファ（直近 HIST_LEN 秒ぶんの送信レート[Mbps]） */
+#define HIST_LEN 60
+double rate_hist[HIST_LEN];
+int hist_pos = 0;
+int hist_filled = 0;
+
+/* Ctrl-C (SIGINT): 終了フラグを立てるだけ。
+   実際の終了処理（ncurses の endwin 等）はループ側で行う。
+   ハンドラ内で endwin/_exit すると端末状態が壊れる/非async-safe なため。 */
 void intr_handler(int n){
     (void)n;
-    fprintf(stderr, "\n# interrupted, exiting.\n");
-    _exit(0);
+    g_quit = 1;
 }
 
 /* SIGUSR1: 測定を止めずに統計カウンタだけリセットする（旧 Ctrl-C の挙動） */
@@ -97,8 +119,29 @@ void reset_handler(int n){
 void update_handler(int n){
 }
 
+/* SIGALRM ハンドラ：描画はせず「1秒経過した」合図を立てるだけ。 */
 void
 display_log(int sig){
+	(void)sig;
+	g_tick = 1;
+}
+
+/* レート履歴リングバッファへ1サンプル追加 */
+static void
+push_rate(double mbps){
+	rate_hist[hist_pos] = mbps;
+	hist_pos = (hist_pos + 1) % HIST_LEN;
+	if(hist_pos == 0) hist_filled = 1;
+}
+
+/* ncurses クライアントダッシュボードの描画（Phase 2 で実装） */
+void render_tui_client(const char *timep, double mbps, long sent, long dropped);
+
+/* 統計のスナップショット＋リセット＋描画。
+   旧 display_log の本体をシグナルハンドラの外（通常コンテキスト）へ移設したもの。
+   ncurses 描画も printf もここから安全に呼べる。 */
+void
+collect_and_render(void){
 	time_t	t;
 	char	timep[30];
 	static int cnt;
@@ -151,26 +194,169 @@ display_log(int sig){
 		cnt++;
 	break;
 	case CLIENT:
-		if(cnt % INTVAL == 0){
-			printf("[ time  ]     Sending Rate        Sent      Dropped    Payload \n");
-			printf("----------+------------------+----------+----------+---------------\n");
-			cnt = 0;
-		}
+	{
 		/* Sent は ENOBUFS で捨てた分を除いた「アプリが実際に送出した数」。
 		   レート(Mbps)もこの実送信数で算出する。ただしこれはアプリから
 		   sendto() が成功した数であって、ドライバ/リンク層でさらに落ちた分は
 		   見えない。ワイヤ上の真値は netstat -ib 等の IF カウンタで要確認。 */
-		printf("[%s]     %.2f (Mbps)        %4ld      %4ld      %4d (byte)\n",
-		timep + 11, (double)((pkt_count - send_drop)*p_len*8)/1024/1024,
-		pkt_count - send_drop, send_drop, p_len);
+		long sent = pkt_count - send_drop;
+		double mbps = (double)(sent*p_len*8)/1024/1024;
+		push_rate(mbps);
+
+		if(g_tui){
+			render_tui_client(timep + 11, mbps, sent, send_drop);
+		} else {
+			if(cnt % INTVAL == 0){
+				printf("[ time  ]     Sending Rate        Sent      Dropped    Payload \n");
+				printf("----------+------------------+----------+----------+---------------\n");
+				cnt = 0;
+			}
+			printf("[%s]     %.2f (Mbps)        %4ld      %4ld      %4d (byte)\n",
+			timep + 11, mbps, sent, send_drop, p_len);
+		}
 		pkt_count = 0;
 		send_drop = 0;
 		cnt++;
+	}
 	break;
 	}
 	/* パイプ/リダイレクト時はブロックバッファになり、_exit で失われる。
 	   定期ログは毎回フラッシュして確実に出力する。 */
-	fflush(stdout);
+	if(!g_tui) fflush(stdout);
+}
+
+/* ncurses 初期化／後始末 ------------------------------------------------- */
+void
+tui_init(void){
+	initscr();
+	cbreak();
+	noecho();
+	curs_set(0);
+	nodelay(stdscr, TRUE);   /* getch() を非ブロッキングに */
+	keypad(stdscr, TRUE);    /* KEY_RESIZE 等を受け取る */
+	if(has_colors()){
+		start_color();
+		use_default_colors();
+		init_pair(1, COLOR_GREEN,  -1);
+		init_pair(2, COLOR_YELLOW, -1);
+		init_pair(3, COLOR_CYAN,   -1);
+		init_pair(4, COLOR_RED,    -1);
+	}
+}
+
+void
+tui_teardown(void){
+	if(g_tui){
+		endwin();
+	}
+}
+
+/* 水平ゲージを描く（0.0〜1.0 を width 文字で表現） */
+static void
+draw_gauge(int y, int x, int width, double frac, int pair){
+	int i, fill;
+	if(frac < 0) frac = 0;
+	if(frac > 1) frac = 1;
+	fill = (int)(frac * width + 0.5);
+	mvaddch(y, x, '[');
+	for(i = 0; i < width; i++){
+		if(i < fill){
+			if(has_colors()) attron(COLOR_PAIR(pair));
+			addch(ACS_CKBOARD);
+			if(has_colors()) attroff(COLOR_PAIR(pair));
+		} else {
+			addch(' ');
+		}
+	}
+	addch(']');
+}
+
+/* 直近 HIST_LEN 秒のレート履歴をスパークライン（縦棒）で描く */
+static void
+draw_sparkline(int y, int x, int width){
+	static const char *bars[] = {" ", ".", ":", "-", "=", "+", "*", "#"};
+	int n = hist_filled ? HIST_LEN : hist_pos;
+	int i;
+	double max = 0.0;
+
+	for(i = 0; i < n; i++){
+		if(rate_hist[i] > max) max = rate_hist[i];
+	}
+	if(max <= 0.0) max = 1.0;
+
+	/* 右端が最新になるよう、古い順に width 本ぶん表示する */
+	int show = (n < width) ? n : width;
+	for(i = 0; i < show; i++){
+		/* リングバッファ上の論理インデックス（古い→新しい） */
+		int idx = (hist_pos - show + i + HIST_LEN) % HIST_LEN;
+		double v = rate_hist[idx];
+		int level = (int)(v / max * 7 + 0.5);
+		if(level < 0) level = 0;
+		if(level > 7) level = 7;
+		if(has_colors()) attron(COLOR_PAIR(1));
+		mvprintw(y, x + (width - show) + i, "%s", bars[level]);
+		if(has_colors()) attroff(COLOR_PAIR(1));
+	}
+}
+
+/* クライアントモードの ncurses ダッシュボード本体 */
+void
+render_tui_client(const char *timep, double mbps, long sent, long dropped){
+	int row = 0;
+	int width, height;
+	double drop_frac = (sent + dropped > 0)
+		? (double)dropped / (sent + dropped) : 0.0;
+
+	getmaxyx(stdscr, height, width);
+	(void)height;
+	erase();
+
+	/* タイトル */
+	if(has_colors()) attron(COLOR_PAIR(3) | A_BOLD);
+	mvprintw(row++, 2, "tssend — CLIENT dashboard");
+	if(has_colors()) attroff(COLOR_PAIR(3) | A_BOLD);
+	row++;
+
+	/* メタ情報 */
+	mvprintw(row++, 2, "Target : %-20s  Port : %s", g_dest, g_port);
+	mvprintw(row++, 2, "Payload: %d byte                Time : %s", p_len, timep);
+	row++;
+
+	/* 現在レート（大きめ表示） */
+	if(has_colors()) attron(COLOR_PAIR(1) | A_BOLD);
+	mvprintw(row++, 2, "Sending Rate : %8.2f Mbps", mbps);
+	if(has_colors()) attroff(COLOR_PAIR(1) | A_BOLD);
+	row++;
+
+	/* スパークライン */
+	{
+		int gw = (width - 12 < HIST_LEN) ? width - 12 : HIST_LEN;
+		if(gw < 1) gw = 1;
+		mvprintw(row, 2, "History:");
+		draw_sparkline(row, 11, gw);
+		row += 2;
+	}
+
+	/* カウンタ */
+	mvprintw(row++, 2, "Sent    : %ld", sent);
+	if(has_colors()) attron(COLOR_PAIR(4));
+	mvprintw(row++, 2, "Dropped : %ld", dropped);
+	if(has_colors()) attroff(COLOR_PAIR(4));
+	row++;
+
+	/* Dropped 率ゲージ */
+	mvprintw(row, 2, "Drop %% ");
+	draw_gauge(row, 11, (width - 24 > 10) ? width - 24 : 10,
+		drop_frac, drop_frac > 0.1 ? 4 : 2);
+	mvprintw(row, width - 9, "%5.1f%%", drop_frac * 100);
+	row += 2;
+
+	/* フッター（操作ヘルプ） */
+	if(has_colors()) attron(A_DIM);
+	mvprintw(row, 2, "[q] quit   [r] reset counters");
+	if(has_colors()) attroff(A_DIM);
+
+	refresh();
 }
 
 void
@@ -190,10 +376,11 @@ usage(void)
 	printf("\t-t\tSet multicast ttl\n");
 	printf("\t-a\tAppend dest addr\n");
 	printf("\t-r\tFor fake source addr\n");
+	printf("\t-G\tncurses dashboard (TUI) mode\n");
 	exit(-1);
 }
 
-#define OPTSTRING "r:sp:l:v:n:a:m:P:t:b:h"
+#define OPTSTRING "r:sp:l:v:n:a:m:P:t:b:Gh"
 
 /*
  * getopt は Linux(GNU) では操作対象（非オプション）の後ろに置かれたオプションも
@@ -292,6 +479,9 @@ main(int argc, char *argv[]) {
 			case 'r':
 				send_addr = optarg;
 			break;
+			case 'G':
+				g_tui = 1;
+			break;
 			case 'h':
 			default:
 				usage();
@@ -379,7 +569,15 @@ void client(int hcnt, char *hname[], char *port, int vseed, int pkt_num, char *s
 #ifdef RTC
 	rtc = open_rtc(RTC_DEFAULTS_HZ);
 #endif
-    show_client_init(port, pkt_num, p_len);
+	g_dest = hname[0];
+	g_port = port;
+
+	/* TUI モードでは printf すると ncurses 画面が壊れるため初期化のみ。 */
+	if(g_tui){
+		tui_init();
+	} else {
+		show_client_init(port, pkt_num, p_len);
+	}
 
 	memset(&pkt, 0, sizeof(struct packet));
 
@@ -410,6 +608,33 @@ void client(int hcnt, char *hname[], char *port, int vseed, int pkt_num, char *s
 	bef = base;
 
 	while(1) {
+		/* 1秒ティック：統計のスナップショット＋描画＋カウンタリセット。
+		   旧コードは SIGALRM ハンドラ内で行っていたが、ncurses を安全に
+		   呼ぶため通常コンテキスト（このループ）へ移設した。 */
+		if(g_tick){
+			g_tick = 0;
+			collect_and_render();
+		}
+
+		/* TUI のキー入力（非ブロッキング） */
+		if(g_tui){
+			int ch = getch();
+			if(ch == 'q' || ch == 'Q'){
+				g_quit = 1;
+			} else if(ch == 'r' || ch == 'R'){
+				cumulate_lost = 0; cumulate_cnt = 0; jitter = 0;
+				hist_pos = 0; hist_filled = 0;
+				memset(rate_hist, 0, sizeof(rate_hist));
+			} else if(ch == KEY_RESIZE){
+				/* 次ティックで再描画されるので何もしない */
+			}
+		}
+
+		/* SIGINT / q による終了要求 */
+		if(g_quit){
+			break;
+		}
+
 #ifdef RTC
 		if(vseed){
 			vpkt = random() % vseed;
@@ -488,6 +713,7 @@ void client(int hcnt, char *hname[], char *port, int vseed, int pkt_num, char *s
 	for(i = 0; i < hcnt; i++){
 		close(ssock[i]);
 	}
+	tui_teardown();   /* TUI 時は端末状態を復元してから戻る */
 }
 
 void show_server_init(char *port){
@@ -513,6 +739,13 @@ void server(char *port, char *m_addr){
 	struct timeval gtod;
 	int buffer[RECV_NUM];
 	int rc;
+
+	/* TUI ダッシュボードは現状クライアントモードのみ対応。
+	   server + -G はテキスト表示にフォールバックする（Phase 4 で対応予定）。 */
+	if(g_tui){
+		fprintf(stderr, "# -G (TUI) is client-only for now; falling back to text output.\n");
+		g_tui = 0;
+	}
 
     show_server_init(port);
 
@@ -544,10 +777,25 @@ void server(char *port, char *m_addr){
 
     while(1){
 
+		/* 1秒ティック：統計表示（旧 SIGALRM ハンドラから移設）。
+		   流入ストリームを受けている間 recv が回るので、ティック後
+		   最初に届いたパケットのタイミングで描画される。
+		   完全な poll() 化（無流入時・キー入力対応）は今後の拡張。 */
+		if(g_tick){
+			g_tick = 0;
+			collect_and_render();
+		}
+		if(g_quit){
+			break;
+		}
+
 		rc = recv(rsock, &pkt, sizeof(pkt), 0);
 
-		if(rc < 0)
-				perror("recv failed");
+		if(rc < 0){
+			/* SIGALRM 等で中断された場合はループ先頭でティック処理して継続 */
+			if(errno == EINTR) continue;
+			perror("recv failed");
+		}
 
 		fract_cnt++;
 

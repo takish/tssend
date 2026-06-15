@@ -1,7 +1,7 @@
 PACKAGE	=	tssend
 CC = gcc
 CFLAGS = -O2 -g -Wall
-#LFLAGS = -lpthread
+LFLAGS = -lncurses
 SRCS	= $(OBJS:%.o=%.c)
 HEADERS	= rtc.h raw_send.h
 OBJS	= tssend.o raw_send.o
