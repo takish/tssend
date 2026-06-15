@@ -1,0 +1,46 @@
+# CLAUDE.md
+
+## プロジェクト概要
+
+`tssend` は C で書かれた UDP トラフィックジェネレータ / パケットロス測定ツール。
+クライアントモードで UDP パケットを送信し、サーバーモードでパケットロス率・ジッターを計測する。
+
+## ビルドコマンド
+
+```bash
+make          # ビルド（gcc -O2 -g -Wall）
+make clean    # 生成物を削除
+make install  # /usr/local/bin/ へコピー
+make tar      # 日付付きtarball生成
+```
+
+ランタイムの実行には root 権限が必要な場合がある（raw ソケット使用時）。
+
+## ファイル構成
+
+| ファイル | 役割 |
+|---------|------|
+| `tssend.c` | main・client・server ロジック、統計レポート |
+| `raw_send.c` | raw IP/UDP ソケット初期化・ヘッダ生成 |
+| `raw_send.h` | `tx_iphdr` / `tx_udphdr` の OS 非依存定義 |
+| `rtc.h` | Linux RTC 高精度タイマー（`#define RTC` 時のみ有効） |
+| `Makefile` | ビルド定義 |
+
+## アーキテクチャ
+
+- `main()` でオプション解析後、`client()` または `server()` に分岐
+- 統計表示は `SIGALRM` ハンドラ (`display_log`) で 1 秒ごとに実行
+- raw ソケット (`-r` オプション) は `raw_send.c` の `raw_udpip_init()` / `fill_udpip_hdr()` を使用
+- `rtc.h` の RTC タイマーは Linux 専用・デフォルト無効（`tssend.c` の `#define RTC` をコメントアウト）
+
+## プラットフォーム注意点
+
+- `raw_send.h` は `struct iphdr` が存在しない macOS に対応するため、`tx_iphdr` / `tx_udphdr` を自前定義
+- `rtc.h` は `#if defined(__linux__)` ガードで macOS ビルドに影響しない
+- RTC タイマー有効時は root 権限が必要（`geteuid() != 0` チェックあり）
+
+## よくある落とし穴
+
+- `-r` (raw ソケット) は root 権限が必要。非 root で実行すると `socket()` が失敗する
+- `-b` (帯域幅) と `-n` (パケット数) と `-l` (ペイロード長) を同時指定した場合の優先順位: `p_len` が DEFAULT_PL 以外なら `pkt_num = band/p_len`、`pkt_num` が DEFAULT_PKT_NUM 以外なら `p_len = band/pkt_num`、それ以外は `pkt_num = band/DEFAULT_PL`
+- デフォルトポートは 9000（クライアント送信・サーバー受信ともに）

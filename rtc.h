@@ -2,6 +2,13 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+/*
+ * RTC (/dev/rtc) を使った高精度タイマーは Linux 固有機能。
+ * tssend.c では既定で #define RTC が無効のため、非 Linux 環境では
+ * この実装ごと無効化しても通常ビルドには影響しない。
+ */
+#if defined(__linux__)
+
 #include <linux/rtc.h>
 #if 0
 #include <spinlock.h>
@@ -73,9 +80,11 @@ stop_rtc(int fd, int hz)
     re = ioctl(fd, RTC_PIE_OFF, 0);
 }
 
-void 
+void
 wait_rtc(int fd)
 {
   long ttt;
   read(fd,&ttt,sizeof(long));
 }
+
+#endif /* __linux__ */
