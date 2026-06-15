@@ -152,12 +152,17 @@ display_log(int sig){
 	break;
 	case CLIENT:
 		if(cnt % INTVAL == 0){
-			printf("[ time  ]     Sending Rate     Fract Send    Dropped    Payload \n");
+			printf("[ time  ]     Sending Rate        Sent      Dropped    Payload \n");
 			printf("----------+------------------+----------+----------+---------------\n");
 			cnt = 0;
 		}
+		/* Sent は ENOBUFS で捨てた分を除いた「アプリが実際に送出した数」。
+		   レート(Mbps)もこの実送信数で算出する。ただしこれはアプリから
+		   sendto() が成功した数であって、ドライバ/リンク層でさらに落ちた分は
+		   見えない。ワイヤ上の真値は netstat -ib 等の IF カウンタで要確認。 */
 		printf("[%s]     %.2f (Mbps)        %4ld      %4ld      %4d (byte)\n",
-		timep + 11, (double)(pkt_count*p_len*8)/1024/1024, pkt_count, send_drop, p_len);
+		timep + 11, (double)((pkt_count - send_drop)*p_len*8)/1024/1024,
+		pkt_count - send_drop, send_drop, p_len);
 		pkt_count = 0;
 		send_drop = 0;
 		cnt++;
@@ -188,6 +193,42 @@ usage(void)
 	exit(-1);
 }
 
+#define OPTSTRING "r:sp:l:v:n:a:m:P:t:b:h"
+
+/*
+ * getopt は Linux(GNU) では操作対象（非オプション）の後ろに置かれたオプションも
+ * 並び替えて解釈するが、macOS(BSD) は最初の非オプションでパースを打ち切る。
+ * 挙動を揃えるため、getopt を呼ぶ前に argv を「オプション群 → 操作対象」へ
+ * 並び替えておく。optstring を見て、引数を取るオプションは次トークンも連れて移動する。
+ */
+static void
+permute_args(int argc, char *argv[], const char *optstring)
+{
+	char *operands[argc];
+	int n_op = 0;
+	int i, w = 1;
+
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--") == 0) {
+			/* これ以降はすべて操作対象として扱う */
+			for (i++; i < argc; i++)
+				operands[n_op++] = argv[i];
+			break;
+		}
+		if (argv[i][0] == '-' && argv[i][1] != '\0') {
+			const char *p = strchr(optstring, argv[i][1]);
+			argv[w++] = argv[i];
+			/* "-t 16" のように引数が別トークンなら一緒に前へ移す */
+			if (p && p[1] == ':' && argv[i][2] == '\0' && i + 1 < argc)
+				argv[w++] = argv[++i];
+		} else {
+			operands[n_op++] = argv[i];
+		}
+	}
+	for (i = 0; i < n_op; i++)
+		argv[w++] = operands[i];
+}
+
 int
 main(int argc, char *argv[]) {
 
@@ -212,7 +253,10 @@ main(int argc, char *argv[]) {
 
 	setitimer(ITIMER_REAL, &timer, NULL);
 
-	while((sw = getopt(argc, argv, "r:sp:l:v:n:a:m:P:t:b:h")) != EOF){
+	/* 操作対象の後ろに置かれたオプションも拾えるよう argv を並び替える（BSD/GNU 差の吸収） */
+	permute_args(argc, argv, OPTSTRING);
+
+	while((sw = getopt(argc, argv, OPTSTRING)) != EOF){
 		switch(sw){
 			case 's':
 				mode = SERVER;
