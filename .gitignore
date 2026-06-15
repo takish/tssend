@@ -1,0 +1,12 @@
+# build artifacts
+*.o
+tssend
+core
+gmon.out
+
+# packaging
+*.tar.gz
+.package
+
+# editor backups
+*~

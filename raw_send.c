@@ -19,9 +19,6 @@
 #include <netinet/ip.h>
 #include <netinet/udp.h>
 
-#include <linux/if_packet.h>
-#include <linux/if_ether.h>
-
 #include "raw_send.h"
 
 int
@@ -67,8 +64,8 @@ fill_udpip_hdr(char *packet,
 	       char *dest_port,
 		   int p_len)
 {
-    struct iphdr *iph;
-    struct udphdr *udph;
+    struct tx_iphdr *iph;
+    struct tx_udphdr *udph;
     unsigned long saddr, daddr;
 	int dport;
 
@@ -77,8 +74,8 @@ fill_udpip_hdr(char *packet,
     saddr = translate_hostname(src_host);
     daddr = translate_hostname(dst_host);
 
-    iph = (struct iphdr *)packet;
-    udph = (struct udphdr *)(packet + sizeof(struct iphdr));
+    iph = (struct tx_iphdr *)packet;
+    udph = (struct tx_udphdr *)(packet + sizeof(struct tx_iphdr));
 
     iph->version = 4;
     iph->ihl = 5;

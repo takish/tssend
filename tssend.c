@@ -1,8 +1,13 @@
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
 #include <sys/types.h>
 #include <sys/time.h>
+#include <sys/resource.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -60,7 +65,8 @@ struct packet pkt;
 struct itimerval timer;
 
 // external value
-long pkt_count = 0; 
+long pkt_count = 0;
+long send_drop = 0;   /* ENOBUFS 等でスキップした送信数（インターバルごとにリセット） */
 int mode = CLIENT;
 int fract_lost;
 int fract_cnt;
@@ -73,7 +79,16 @@ int change;
 int p_len = DEFAULT_PL;
 long jitter = 0;
 
+/* Ctrl-C (SIGINT): 即座に終了する */
 void intr_handler(int n){
+    (void)n;
+    fprintf(stderr, "\n# interrupted, exiting.\n");
+    _exit(0);
+}
+
+/* SIGUSR1: 測定を止めずに統計カウンタだけリセットする（旧 Ctrl-C の挙動） */
+void reset_handler(int n){
+    (void)n;
     cumulate_lost = 0;
     cumulate_cnt = 0;
     jitter = 0;
@@ -108,13 +123,13 @@ display_log(int sig){
 			if(start != 0){
 			printf("# \n");
 				printf("# Interval Report [%d sec]\n", INTVAL);
-				printf("#  Cumulative Lost:%6d Cumulative Packet:%6d  Packet Loss Rate:%2.2f % \n", 
+				printf("#  Cumulative Lost:%6d Cumulative Packet:%6d  Packet Loss Rate:%2.2f %% \n",
 				int_lost, int_cnt, (float)int_lost/(int_lost + int_cnt) * 100);
 				printf("# \n");
 			}
 				start = 1;
 
-			printf("[  time  ]   Fract Lost   Fract Recv    Total Lost   Jitter[ms]  Loss Rate[%]\n");
+			printf("[  time  ]   Fract Lost   Fract Recv    Total Lost   Jitter[ms]  Loss Rate[%%]\n");
 			printf("----------+-------------+------------+--------------+----------+----------\n");
 			int_cnt = 0;
 			int_lost = 0;
@@ -137,16 +152,20 @@ display_log(int sig){
 	break;
 	case CLIENT:
 		if(cnt % INTVAL == 0){
-			printf("[ time  ]     Sending Rate     Fract Send    Payload \n");
-			printf("----------+------------------+----------+---------------\n");
+			printf("[ time  ]     Sending Rate     Fract Send    Dropped    Payload \n");
+			printf("----------+------------------+----------+----------+---------------\n");
 			cnt = 0;
 		}
-		printf("[%s]     %.2f (Mbps)        %4d       %4d (byte)\n",
-		timep + 11, (double)(pkt_count*p_len*8)/1024/1024, pkt_count, p_len);
+		printf("[%s]     %.2f (Mbps)        %4ld      %4ld      %4d (byte)\n",
+		timep + 11, (double)(pkt_count*p_len*8)/1024/1024, pkt_count, send_drop, p_len);
 		pkt_count = 0;
+		send_drop = 0;
 		cnt++;
 	break;
 	}
+	/* パイプ/リダイレクト時はブロックバッファになり、_exit で失われる。
+	   定期ログは毎回フラッシュして確実に出力する。 */
+	fflush(stdout);
 }
 
 void
@@ -181,7 +200,7 @@ main(int argc, char *argv[]) {
 	int hcnt = 1;
 	int vseed = 0;
 	int band = 0;
-	char *send_addr = "NULL";
+	char *send_addr = NULL;   /* -r 指定時のみ偽装ソースアドレス文字列が入る */
 	int ttl;
 
 	signal(SIGALRM, display_log);
@@ -261,6 +280,7 @@ main(int argc, char *argv[]) {
 	setpriority(PRIO_PROCESS, 0, -20);
 
 	signal(SIGINT, intr_handler);
+	signal(SIGUSR1, reset_handler);
 	signal(SIGHUP, update_handler);
  
 	if(mode == CLIENT){     
@@ -322,7 +342,7 @@ void client(int hcnt, char *hname[], char *port, int vseed, int pkt_num, char *s
 	sock_buflen = SOCK_BUFLEN;
 
 	for(i = 0; i < hcnt; i++){
-		if(send_addr != "NULL"){
+		if(send_addr){
 			ssock[i] = raw_udpip_init();
 			fill_udpip_hdr(packet[i], send_addr, hname[i], port, p_len); 
 		} else {
@@ -382,17 +402,21 @@ void client(int hcnt, char *hname[], char *port, int vseed, int pkt_num, char *s
 					}
 
 					for(i = 0;i < hcnt; i++){
-						if(send_addr != "NULL"){
-							memcpy(packet[i] + sizeof(struct udphdr) + sizeof(struct iphdr), &pkt, p_len);
+						if(send_addr){
+							memcpy(packet[i] + sizeof(struct tx_udphdr) + sizeof(struct tx_iphdr), &pkt, p_len);
 							dest_sin.sin_family = AF_INET;
 							dest_sin.sin_addr.s_addr = inet_addr(hname[i]);
-							if(sendto(ssock[i], &packet[i], p_len + sizeof(struct udphdr) + sizeof(struct iphdr), 0, (struct sockaddr *)&dest_sin, sizeof(dest_sin)) < 0) {
-							printf("sendto failed\n");
+							if(sendto(ssock[i], &packet[i], p_len + sizeof(struct tx_udphdr) + sizeof(struct tx_iphdr), 0, (struct sockaddr *)&dest_sin, sizeof(dest_sin)) < 0) {
+							/* ENOBUFS は送信キュー溢れによる一時的な背圧（特に macOS）。
+							   致命的ではないのでこのパケットは捨てて送信を継続する。 */
+							if(errno == ENOBUFS){ send_drop++; continue; }
+							fprintf(stderr, "sendto failed: %s\n", strerror(errno));
 							exit(1);
 						}
 						} else {
 						if(sendto(ssock[i], &pkt, p_len, 0, your_addr[i], your_adlen[i]) < 0) {
-							printf("unspec sendto failed\n");
+							if(errno == ENOBUFS){ send_drop++; continue; }
+							fprintf(stderr, "unspec sendto failed: %s\n", strerror(errno));
 							exit(1);
 						}
 						}
@@ -441,7 +465,7 @@ void server(char *port, char *m_addr){
 	struct ip_mreq multicastRequest;
 	int i;
 	struct addrinfo hints;
-	int length = sizeof(hints);
+	socklen_t length = sizeof(hints);
 	struct timeval gtod;
 	int buffer[RECV_NUM];
 	int rc;
