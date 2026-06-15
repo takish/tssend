@@ -90,10 +90,23 @@ make install
 ## 出力（クライアントモード）
 
 ```
-[ time  ]     Sending Rate     Fract Send    Payload
-----------+------------------+----------+---------------
-[HH:MM:SS]     X.XX (Mbps)        N       PPPP (byte)
+[ time  ]     Sending Rate        Sent      Dropped    Payload
+----------+------------------+----------+----------+---------------
+[HH:MM:SS]     X.XX (Mbps)        N         N       PPPP (byte)
 ```
+
+- **Sent**: `sendto()` が成功したパケット数（ENOBUFS でスキップした分を除く）
+- **Dropped**: ENOBUFS（送信キュー溢れ）で捨てたパケット数
+
+> ワイヤ上の真値は `netstat -ib` などで IF カウンタを確認すること。
+
+## シグナル
+
+| シグナル | 動作 |
+|--------|------|
+| `SIGINT` (Ctrl-C) | 即座に終了 |
+| `SIGUSR1` | 累積統計カウンタをリセット（測定は継続） |
+| `SIGHUP` | 何もしない（将来拡張用） |
 
 ## ファイル構成
 
